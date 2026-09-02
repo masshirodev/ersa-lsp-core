@@ -389,8 +389,9 @@ impl LSP {
     }
 
     /// Resolve symbols from the detected main.gpc and its imports.
-    /// Extends the existing imported_* maps so all handlers pick them up automatically.
-    /// Must be called after `resolve_imports` which clears and repopulates imported_* maps.
+    /// Merges results into the imported_* maps so all handlers pick them up automatically.
+    /// When `imports` is enabled, call after `resolve_imports` (which replaces the maps).
+    /// When `imports` is disabled, this replaces the maps itself to avoid duplicates.
     async fn resolve_main_file_symbols(&self, uri: &str) {
         if !self.features.main_file {
             return;
@@ -402,9 +403,10 @@ impl LSP {
         };
 
         // Don't resolve if we ARE the main file
+        let current_path = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok());
         let main_path = std::path::Path::new(&main_file_path);
-        if let Some(current_path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) {
-            if current_path == main_path {
+        if let Some(ref cp) = current_path {
+            if *cp == main_path {
                 return;
             }
         }
@@ -417,43 +419,29 @@ impl LSP {
             return;
         };
 
-        let current_path = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok());
+        // Collect all symbols into local vecs first, then merge once at the end.
+        // This avoids stale data if any read fails partway through.
+        let mut all_functions = Vec::new();
+        let mut all_macros = Vec::new();
+        let mut all_variables = Vec::new();
 
         // Extract symbols from main.gpc
-        let functions = {
+        all_functions.extend({
             let mut parser = self.parser.lock().unwrap();
             parser.extract_user_functions(&main_text, &main_uri)
-        };
-        self.imported_functions
-            .lock()
-            .unwrap()
-            .entry(uri.to_string())
-            .or_default()
-            .extend(functions);
+        });
 
         if self.features.macros {
-            let macros = {
+            all_macros.extend({
                 let mut parser = self.parser.lock().unwrap();
                 parser.extract_user_macros(&main_text, &main_uri)
-            };
-            self.imported_macros
-                .lock()
-                .unwrap()
-                .entry(uri.to_string())
-                .or_default()
-                .extend(macros);
+            });
         }
 
-        let variables = {
+        all_variables.extend({
             let mut parser = self.parser.lock().unwrap();
             parser.extract_user_variables(&main_text, &main_uri)
-        };
-        self.imported_variables
-            .lock()
-            .unwrap()
-            .entry(uri.to_string())
-            .or_default()
-            .extend(variables);
+        });
 
         // Follow imports from main.gpc
         let import_paths = {
@@ -485,41 +473,38 @@ impl LSP {
                     continue;
                 };
 
-                let functions = {
+                all_functions.extend({
                     let mut parser = self.parser.lock().unwrap();
                     parser.extract_user_functions(&imported_text, &resolved_uri)
-                };
-                self.imported_functions
-                    .lock()
-                    .unwrap()
-                    .entry(uri.to_string())
-                    .or_default()
-                    .extend(functions);
+                });
 
                 if self.features.macros {
-                    let macros = {
+                    all_macros.extend({
                         let mut parser = self.parser.lock().unwrap();
                         parser.extract_user_macros(&imported_text, &resolved_uri)
-                    };
-                    self.imported_macros
-                        .lock()
-                        .unwrap()
-                        .entry(uri.to_string())
-                        .or_default()
-                        .extend(macros);
+                    });
                 }
 
-                let variables = {
+                all_variables.extend({
                     let mut parser = self.parser.lock().unwrap();
                     parser.extract_user_variables(&imported_text, &resolved_uri)
-                };
-                self.imported_variables
-                    .lock()
-                    .unwrap()
-                    .entry(uri.to_string())
-                    .or_default()
-                    .extend(variables);
+                });
             }
+        }
+
+        // Merge into imported_* maps.
+        // When `imports` is enabled, resolve_imports already replaced the entries,
+        // so we extend. When disabled, we insert (replace) to avoid accumulation.
+        let key = uri.to_string();
+
+        if self.features.imports {
+            self.imported_functions.lock().unwrap().entry(key.clone()).or_default().extend(all_functions);
+            self.imported_macros.lock().unwrap().entry(key.clone()).or_default().extend(all_macros);
+            self.imported_variables.lock().unwrap().entry(key.clone()).or_default().extend(all_variables);
+        } else {
+            self.imported_functions.lock().unwrap().insert(key.clone(), all_functions);
+            self.imported_macros.lock().unwrap().insert(key.clone(), all_macros);
+            self.imported_variables.lock().unwrap().insert(key.clone(), all_variables);
         }
 
         self.log(&format!(
